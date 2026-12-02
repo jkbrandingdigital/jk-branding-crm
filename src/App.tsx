@@ -159,6 +159,9 @@ import AccountsDashboard from './pages/accounts/Dashboard'
 import AdminFinanceDashboard from './pages/admin/FinanceDashboard'
 import AccountsQuotationView from './pages/accounts/QuotationView'
 import AccountsQuotationEdit from './pages/accounts/QuotationEdit'
+import AccountsCustomers from './pages/accounts/Customers'
+import AccountsProjects from './pages/accounts/Projects'
+import AccountsTds from './pages/accounts/Tds'
 import AdminMyLeave from './pages/admin/MyLeave'
 import ManagerMyLeave from './pages/manager/MyLeave'
 import ManagerAttendancePage from './pages/manager/Attendance'
@@ -185,6 +188,7 @@ import HrReceptionReport from './pages/hr/ReceptionReport'
 // a client opens from the WhatsApp link — no CRM login.
 import DigitalPage from './pages/digital/Digital'
 import DigitalConnect from './pages/digital/Connect'
+import DigitalReview from './pages/digital/Review'
 // The Digital role's own side (/dm): home, their projects, and the same
 // everyday screens every role has.
 import DmDashboard from './pages/dm/Dashboard'
@@ -487,6 +491,11 @@ function AppRoutes() {
           <Route path="/accounts/profit" element={<AccountsProfit />} />
           <Route path="/accounts/approvals" element={<AccountsApprovals />} />
           <Route path="/accounts/incentive" element={<AccountsIncentive />} />
+          <Route path="/accounts/tds" element={<AccountsTds />} />
+          {/* Switched on per person in Employees (mod_customers /
+              mod_projects). Without it, back to their home. */}
+          <Route path="/accounts/customers" element={may('mod_customers') ? <AccountsCustomers /> : <Navigate to="/accounts" replace />} />
+          <Route path="/accounts/projects" element={may('mod_projects') ? <AccountsProjects /> : <Navigate to="/accounts" replace />} />
           <Route path="/accounts/quotations" element={<Guard ok={may('mod_quotations')}><AccountsQuotations /></Guard>} />
           <Route path="/accounts/quotations/new" element={<Guard ok={may('quote_create')}><AccountsQuotationEdit /></Guard>} />
           <Route path="/accounts/quotations/:id/preview" element={<Guard ok={may('mod_quotations')}><AccountsQuotationView /></Guard>} />
@@ -537,10 +546,12 @@ export default function App() {
     <BrowserRouter>
       <AuthProvider>
         <Routes>
-          {/* Public: a client connecting their Facebook page. Outside
+          {/* Public: a client connecting their Facebook page (/connect) or
+              checking posts (/review). Outside
               AppRoutes on purpose — that one shows the login page to
               anybody who is not signed in, and the client never is. */}
           <Route path="/connect/:token" element={<DigitalConnect />} />
+          <Route path="/review/:token" element={<DigitalReview />} />
           <Route path="*" element={<AppRoutes />} />
         </Routes>
       </AuthProvider>

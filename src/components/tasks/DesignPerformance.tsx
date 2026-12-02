@@ -20,6 +20,7 @@ import { pctOf, zoneOf } from '../../lib/targets'
 import ExtraTimeInbox from './ExtraTimeInbox'
 import CoordinatorPerformance from './CoordinatorPerformance'
 import { mins } from './taskUtils'
+import { downloadWorkLog } from './workLogReport'
 
 /*
   A designer's report, built on one comparison: the time a job was meant to
@@ -411,6 +412,20 @@ export default function DesignPerformance() {
     if (p === 'custom') return
     setTFrom(startOf(p))
     setTTo(today())
+  }
+
+  // The day-by-day work log, in the sheet's own columns (one row per
+  // sitting). Same days and same designer as the task list.
+  const [logSaving, setLogSaving] = useState(false)
+  async function downloadLog() {
+    setLogSaving(true)
+    try {
+      const n = await downloadWorkLog(tFrom, tTo, who || null)
+      if (n === 0) setError('No timer was run in these days.')
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    }
+    setLogSaving(false)
   }
 
   // Excel opens a BOM'd CSV straight away — one file, no extra library,
@@ -1122,84 +1137,6 @@ export default function DesignPerformance() {
         </section>
       </div>
 
-      {/* ---- Trend, split, quick stats ---- */}
-      <div className="grid gap-4 lg:grid-cols-3">
-        <section className={`${card} flex flex-col p-4 lg:col-span-2`}>
-          <div className="mb-3">
-            <h2 className="font-medium text-white">Hours — allowed against actual</h2>
-            <p className="mt-0.5 text-xs text-gray-500">{periodLabel}</p>
-          </div>
-          {data.length === 0 ? (
-            <p className="flex h-full min-h-[220px] flex-col items-center justify-center gap-2 text-center text-sm text-gray-500">
-              <CheckCircle2 size={22} className="opacity-25" />
-              {loading ? 'Loading…' : <>No finished design work in these days.<br /><span className="text-xs text-gray-600">Try Weekly or Monthly above.</span></>}
-            </p>
-          ) : (
-          <div className="h-64">
-            <ResponsiveContainer width="100%" height="100%">
-              <AreaChart data={data} margin={{ top: 8, right: 8, left: 0, bottom: 0 }}>
-                <defs>
-                  <linearGradient id="gAllowed" x1="0" y1="0" x2="0" y2="1">
-                    <stop offset="0%" stopColor={chart.series[1]} stopOpacity={0.35} />
-                    <stop offset="100%" stopColor={chart.series[1]} stopOpacity={0} />
-                  </linearGradient>
-                  <linearGradient id="gActual" x1="0" y1="0" x2="0" y2="1">
-                    <stop offset="0%" stopColor={chart.series[0]} stopOpacity={0.35} />
-                    <stop offset="100%" stopColor={chart.series[0]} stopOpacity={0} />
-                  </linearGradient>
-                </defs>
-                <CartesianGrid stroke={chart.grid} vertical={false} />
-                <XAxis dataKey="label" tick={{ fill: chart.axis, fontSize: 11 }} axisLine={false} tickLine={false} minTickGap={10} />
-                <YAxis tick={{ fill: chart.axis, fontSize: 11 }} axisLine={false} tickLine={false} width={40} unit="h" />
-                <Tooltip
-                  contentStyle={chart.tooltip}
-                  itemStyle={chart.tooltipItem}
-                  labelStyle={{ color: chart.axisStrong, marginBottom: 2 }}
-                  formatter={(v, n) => [`${Number(v) || 0} h`, n]}
-                />
-                <Legend wrapperStyle={{ fontSize: 12 }} />
-                <Area type="monotone" dataKey="Allowed" stroke={chart.series[1]} strokeWidth={2} fill="url(#gAllowed)" />
-                <Area type="monotone" dataKey="Actual" stroke={chart.series[0]} strokeWidth={2.5} fill="url(#gActual)" />
-                <Area type="monotone" dataKey="Changes" stroke={chart.series[2]} strokeWidth={1.5} fillOpacity={0} />
-              </AreaChart>
-            </ResponsiveContainer>
-          </div>
-          )}
-        </section>
-
-        <div className="space-y-4">
-          <section className={`${card} p-4`}>
-            <h2 className="mb-2 font-medium text-white">Where the work stands</h2>
-            <div className="h-48">
-              <DonutChart
-                data={[
-                  { name: 'Finished', value: total.done, color: chart.series[1] },
-                  { name: 'Running', value: started.length, color: chart.series[0] },
-                  { name: 'Not started', value: notStarted.length, color: chart.series[3] },
-                ]}
-                centerLabel="Tasks"
-                empty="Nothing in these days."
-              />
-            </div>
-          </section>
-
-          <section className={card}>
-            <Stat first icon={Timer} k="Average time on a finished job" v={avgDone > 0 ? mins(avgDone) : '—'} />
-            <Stat icon={Clock} k="Hours at work in these days" v={mins(total.worked)} />
-            <Stat
-              icon={RotateCcw}
-              k={`On changes · ${total.client} client · ${total.ours} ours`}
-              v={mins(total.change)}
-            />
-            <Stat
-              icon={TrendingUp}
-              k="Efficiency · allowed ÷ actual"
-              v={effText(eff)}
-            />
-          </section>
-        </div>
-      </div>
-
       {/* Shows itself only to whoever may decide, and only when
           something is waiting. */}
       <ExtraTimeInbox onDecided={() => { setLoading(true); void load() }} />
@@ -1217,6 +1154,16 @@ export default function DesignPerformance() {
                 <h2 className="font-medium text-white">Every task</h2>
                 <p className="mt-0.5 text-xs text-gray-500">{tablePeriodLabel}</p>
               </span>
+              <span className="flex flex-wrap items-center gap-2">
+              <button
+                onClick={downloadLog}
+                disabled={logSaving}
+                title="Every timer sitting, day by day — Designer, Coordinator, Date, Start, Company, Service, Updates, End"
+                className="flex items-center gap-2 rounded-lg border border-orange-500/60 px-4 py-2 text-sm font-semibold text-orange-300 hover:bg-orange-500/10 disabled:opacity-50"
+              >
+                {logSaving ? <Loader2 className="h-4 w-4 animate-spin" /> : <Download className="h-4 w-4" />}
+                Report
+              </button>
               <button
                 onClick={download}
                 disabled={saving || tableRows.length === 0}
@@ -1225,6 +1172,7 @@ export default function DesignPerformance() {
                 {saving ? <Loader2 className="h-4 w-4 animate-spin" /> : <Download className="h-4 w-4" />}
                 Excel · {tableRows.length}
               </button>
+              </span>
             </div>
 
             <div className="flex flex-wrap items-center gap-3">
@@ -1391,6 +1339,84 @@ export default function DesignPerformance() {
             </table>
           </div>
         </section>
+      </div>
+
+      {/* ---- Trend, split, quick stats ---- */}
+      <div className="grid gap-4 lg:grid-cols-3">
+        <section className={`${card} flex flex-col p-4 lg:col-span-2`}>
+          <div className="mb-3">
+            <h2 className="font-medium text-white">Hours — allowed against actual</h2>
+            <p className="mt-0.5 text-xs text-gray-500">{periodLabel}</p>
+          </div>
+          {data.length === 0 ? (
+            <p className="flex h-full min-h-[220px] flex-col items-center justify-center gap-2 text-center text-sm text-gray-500">
+              <CheckCircle2 size={22} className="opacity-25" />
+              {loading ? 'Loading…' : <>No finished design work in these days.<br /><span className="text-xs text-gray-600">Try Weekly or Monthly above.</span></>}
+            </p>
+          ) : (
+          <div className="h-64">
+            <ResponsiveContainer width="100%" height="100%">
+              <AreaChart data={data} margin={{ top: 8, right: 8, left: 0, bottom: 0 }}>
+                <defs>
+                  <linearGradient id="gAllowed" x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="0%" stopColor={chart.series[1]} stopOpacity={0.35} />
+                    <stop offset="100%" stopColor={chart.series[1]} stopOpacity={0} />
+                  </linearGradient>
+                  <linearGradient id="gActual" x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="0%" stopColor={chart.series[0]} stopOpacity={0.35} />
+                    <stop offset="100%" stopColor={chart.series[0]} stopOpacity={0} />
+                  </linearGradient>
+                </defs>
+                <CartesianGrid stroke={chart.grid} vertical={false} />
+                <XAxis dataKey="label" tick={{ fill: chart.axis, fontSize: 11 }} axisLine={false} tickLine={false} minTickGap={10} />
+                <YAxis tick={{ fill: chart.axis, fontSize: 11 }} axisLine={false} tickLine={false} width={40} unit="h" />
+                <Tooltip
+                  contentStyle={chart.tooltip}
+                  itemStyle={chart.tooltipItem}
+                  labelStyle={{ color: chart.axisStrong, marginBottom: 2 }}
+                  formatter={(v, n) => [`${Number(v) || 0} h`, n]}
+                />
+                <Legend wrapperStyle={{ fontSize: 12 }} />
+                <Area type="monotone" dataKey="Allowed" stroke={chart.series[1]} strokeWidth={2} fill="url(#gAllowed)" />
+                <Area type="monotone" dataKey="Actual" stroke={chart.series[0]} strokeWidth={2.5} fill="url(#gActual)" />
+                <Area type="monotone" dataKey="Changes" stroke={chart.series[2]} strokeWidth={1.5} fillOpacity={0} />
+              </AreaChart>
+            </ResponsiveContainer>
+          </div>
+          )}
+        </section>
+
+        <div className="space-y-4">
+          <section className={`${card} p-4`}>
+            <h2 className="mb-2 font-medium text-white">Where the work stands</h2>
+            <div className="h-48">
+              <DonutChart
+                data={[
+                  { name: 'Finished', value: total.done, color: chart.series[1] },
+                  { name: 'Running', value: started.length, color: chart.series[0] },
+                  { name: 'Not started', value: notStarted.length, color: chart.series[3] },
+                ]}
+                centerLabel="Tasks"
+                empty="Nothing in these days."
+              />
+            </div>
+          </section>
+
+          <section className={card}>
+            <Stat first icon={Timer} k="Average time on a finished job" v={avgDone > 0 ? mins(avgDone) : '—'} />
+            <Stat icon={Clock} k="Hours at work in these days" v={mins(total.worked)} />
+            <Stat
+              icon={RotateCcw}
+              k={`On changes · ${total.client} client · ${total.ours} ours`}
+              v={mins(total.change)}
+            />
+            <Stat
+              icon={TrendingUp}
+              k="Efficiency · allowed ÷ actual"
+              v={effText(eff)}
+            />
+          </section>
+        </div>
       </div>
 
       {/* ---- The coordinator — measured on their own job, not the designers' ---- */}

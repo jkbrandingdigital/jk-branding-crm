@@ -130,6 +130,8 @@ export default function TaskBoard() {
   // group's task, never as a card of its own.
   const [groupIds, setGroupIds] = useState<Set<string>>(new Set())
   const [partIds, setPartIds] = useState<Set<string>>(new Set())
+  // Plan / Calendar: no fixed time, paid as spent — never "over".
+  const [trackedIds, setTrackedIds] = useState<Set<string>>(new Set())
 
   /*
     Who has a timer running, by task.
@@ -139,19 +141,29 @@ export default function TaskBoard() {
     Without it the only way to know is to open the task or go to Team
     activity, and nobody does that for twenty cards.
 
-    `team_activity()` already answers it and already decides who may
-    ask: a super admin, or anybody with `timer_view_all` switched on.
+    `board_live()` answers it and decides who may ask: a super admin,
+    a sub admin, or anybody with `timer_view_all` switched on.
     A designer without it gets an empty list and sees no badges —
     their own running task is marked by the timer button anyway.
   */
   const [liveOn, setLiveOn] = useState<Record<string, string>>({})
 
   const loadLive = useCallback(async () => {
-    const { data } = await supabase.rpc('team_activity')
+    // board_live (T40): super admin, sub admin and timer_view_all get the
+    // list; anybody else gets an empty one. A timer on a group's part
+    // (Brochure → Inner Pages) also marks the group's card — the part
+    // has no card of its own.
+    const { data } = await supabase.rpc('board_live')
     const next: Record<string, string> = {}
-    for (const r of (data ?? []) as { task_id: string | null; full_name: string | null }[]) {
+    const put = (id: string, name: string) => {
+      if (!next[id]) next[id] = name
+      else if (!next[id].split(', ').includes(name)) next[id] = `${next[id]}, ${name}`
+    }
+    for (const r of (data ?? []) as { task_id: string | null; parent_task_id: string | null; full_name: string | null }[]) {
       if (!r.task_id) continue
-      next[r.task_id] = next[r.task_id] ? `${next[r.task_id]}, ${r.full_name ?? '?'}` : r.full_name ?? '?'
+      const name = r.full_name ?? '?'
+      put(r.task_id, name)
+      if (r.parent_task_id) put(r.parent_task_id, name)
     }
     setLiveOn(next)
   }, [])
@@ -187,17 +199,35 @@ export default function TaskBoard() {
   const canAssign = can('task_assign')
   const canClose = can('task_close')
 
+  /*
+    Closed work only grows. The board brings every open task, but
+    Completed / Rejected only from the last 30 days; "Load older" at the
+    bottom of those columns widens it. Comments, files and time are then
+    read for the loaded tasks only — not for every task ever made.
+  */
+  const CLOSED_STEPS = [30, 90, 365, null] as const
+  const [closedStep, setClosedStep] = useState(0)
+  const closedDays = CLOSED_STEPS[closedStep]
+  // Cards drawn per column; the rest wait behind "Show more".
+  const PAGE = 30
+  const [shownOf, setShownOf] = useState<Record<string, number>>({})
+
   const load = useCallback(async () => {
     setError('')
     try {
-      const [t, s, l, st, c, ts, wt] = await Promise.all([
-        loadTasks(), loadTaskStages(), loadTaskLabels(), loadStaff(), loadTaskCounts(), loadTimeStatus(),
+      const [s, l, st, wt] = await Promise.all([
+        loadTaskStages(), loadTaskLabels(), loadStaff(),
         // Inactive ones too: a part switched off later still has tasks.
-        supabase.from('work_types').select('id, is_group, parent_id'),
+        supabase.from('work_types').select('id, is_group, parent_id, time_as_spent'),
       ])
-      const types = (wt.data ?? []) as { id: string; is_group: boolean | null; parent_id: string | null }[]
+      const closedIds = s.filter((x) => x.is_done || x.is_rejected).map((x) => x.id)
+      const t = await loadTasks(closedIds, closedDays)
+      const ids = t.map((x) => x.id)
+      const [c, ts] = await Promise.all([loadTaskCounts(ids), loadTimeStatus(ids)])
+      const types = (wt.data ?? []) as { id: string; is_group: boolean | null; parent_id: string | null; time_as_spent?: boolean | null }[]
       setGroupIds(new Set(types.filter((w) => w.is_group).map((w) => w.id)))
       setPartIds(new Set(types.filter((w) => w.parent_id).map((w) => w.id)))
+      setTrackedIds(new Set(types.filter((w) => w.time_as_spent).map((w) => w.id)))
       setTasks(t)
       setStages(s)
       setLabels(l)
@@ -208,9 +238,16 @@ export default function TaskBoard() {
       setError((e as Error).message)
     }
     setLoading(false)
-  }, [])
+  }, [closedDays])
 
   useEffect(() => { load() }, [load])
+
+  // A date filter older than what is loaded asks for all closed tasks —
+  // otherwise "From 1 Sep" would quietly show only the last 30 days.
+  useEffect(() => {
+    if (!from || closedDays == null) return
+    if (new Date(from).getTime() < Date.now() - closedDays * 86400000) setClosedStep(CLOSED_STEPS.length - 1)
+  }, [from, closedDays])
 
   // One click anywhere else closes an open card menu
   useEffect(() => {
@@ -433,15 +470,24 @@ export default function TaskBoard() {
     // judging a job nobody is doing.
     const split = (ts?.child_count ?? 0) > 0
     const timed = allowed > 0 && !split
-    const over = timed && spent > allowed
+    const asSpent = !split && !!t.work_type_id && trackedIds.has(t.work_type_id)
+    const over = timed && !asSpent && spent > allowed
+    // A group job (Brochure, Logo …) or a split task is judged on its
+    // parts added up — the same green / red as any other job.
+    const rolledAllowed = ts?.rolled_allowed_mins ?? 0
+    const rolledSpent = Math.round((ts?.rolled_spent_secs ?? 0) / 60)
+    const rolledTimed = split && rolledAllowed > 0
+    const rolledOver = rolledTimed && rolledSpent > rolledAllowed
+    const anyTimed = timed || rolledTimed || asSpent
+    const anyOver = over || rolledOver
 
     // Inline colours on purpose: theme.css does not map every opacity, so a
     // Tailwind tint turns black on cream. Written out for both themes
     // instead — on cream the fill is lighter and the text much darker,
     // because pale-on-pale cannot be read.
-    const tint = !timed
+    const tint = !anyTimed
       ? undefined
-      : over
+      : anyOver
         ? dark
           ? { borderColor: 'rgba(220,38,38,0.55)', background: 'rgba(220,38,38,0.08)' }
           : { borderColor: 'rgba(185,28,28,0.40)', background: 'rgba(220,38,38,0.05)' }
@@ -449,7 +495,7 @@ export default function TaskBoard() {
           ? { borderColor: 'rgba(5,150,105,0.45)', background: 'rgba(5,150,105,0.07)' }
           : { borderColor: 'rgba(4,120,87,0.35)',  background: 'rgba(5,150,105,0.05)' }
 
-    const timeChip = over
+    const timeChip = anyOver
       ? dark
         ? { background: 'rgba(220,38,38,0.15)', color: '#fca5a5' }
         : { background: 'rgba(220,38,38,0.12)', color: '#991b1b' }
@@ -518,7 +564,12 @@ export default function TaskBoard() {
 
           {/* Allowed vs spent, in words, because the colour alone does not say
               by how much. */}
-          {timed && (
+          {asSpent && (
+            <span className="rounded px-1.5 py-0.5 text-[11px] font-medium" style={timeChip} title="No fixed time — paid for the time spent">
+              {mins(spent)} · as spent
+            </span>
+          )}
+          {timed && !asSpent && (
             <span
               className="rounded px-1.5 py-0.5 text-[11px] font-medium"
               style={timeChip}
@@ -538,7 +589,7 @@ export default function TaskBoard() {
           {/* A brochure's parts are not pieces handed out — "2 of 1 given
               out" read as nonsense. It shows its parts and their time. */}
           {split && t.work_type_id && groupIds.has(t.work_type_id) && (
-            <span className="rounded bg-[#232323] px-1.5 py-0.5 text-[11px] text-gray-300">
+            <span className="rounded px-1.5 py-0.5 text-[11px] font-medium" style={rolledTimed ? timeChip : undefined}>
               {ts?.child_count} {(ts?.child_count ?? 0) === 1 ? 'part' : 'parts'}
               {' · '}{mins(Math.round((ts?.rolled_spent_secs ?? 0) / 60))} / {mins(ts?.rolled_allowed_mins ?? 0)}
             </span>
@@ -860,6 +911,8 @@ export default function TaskBoard() {
         <div className={`flex gap-4 ${BOARD_WRAP} pb-2`}>
           {stages.map((s) => {
             const items = sorted.filter((t) => t.stage_id === s.id)
+            const limit = shownOf[s.id] ?? PAGE
+            const closedCol = s.is_done || s.is_rejected
             return (
               <div
                 key={s.id}
@@ -871,9 +924,35 @@ export default function TaskBoard() {
                   <span className="text-sm font-semibold text-white">{s.name}</span>
                   <span className="rounded-full bg-black/25 px-2 py-0.5 text-xs font-medium text-white">{items.length}</span>
                 </div>
-                <div className="flex-1 space-y-2.5 p-2.5">
-                  {items.map((t) => <Card key={t.id} t={t} />)}
+                {/* On a wide screen each column scrolls on its own, so the
+                    page stays one screen tall however many tasks there are. */}
+                <div className="flex-1 space-y-2.5 p-2.5 lg:max-h-[calc(100vh-12.75rem)] lg:overflow-y-auto">
+                  {items.slice(0, limit).map((t) => <Card key={t.id} t={t} />)}
                   {items.length === 0 && <p className="py-8 text-center text-xs text-gray-600">Nothing here.</p>}
+                  {items.length > limit && (
+                    <button
+                      onClick={() => setShownOf((m) => ({ ...m, [s.id]: limit + PAGE }))}
+                      className="w-full rounded-lg border border-dashed border-[#2a2a2a] py-2 text-xs text-gray-400 hover:border-orange-500/50 hover:text-orange-300"
+                    >
+                      Show {Math.min(PAGE, items.length - limit)} more · {items.length - limit} left
+                    </button>
+                  )}
+                  {closedCol && (
+                    <div className="pt-1 text-center text-[11px] text-gray-600">
+                      {closedDays != null ? `Last ${closedDays} days` : 'All time'}
+                      {closedStep < CLOSED_STEPS.length - 1 && (
+                        <>
+                          {' · '}
+                          <button
+                            onClick={() => setClosedStep((n) => n + 1)}
+                            className="text-orange-400 hover:underline"
+                          >
+                            {CLOSED_STEPS[closedStep + 1] != null ? `Load last ${CLOSED_STEPS[closedStep + 1]} days` : 'Load all'}
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  )}
                 </div>
               </div>
             )

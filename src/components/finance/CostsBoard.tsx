@@ -9,9 +9,9 @@ import { DateField } from '../DateField'
 import { downloadXlsx } from '../../lib/xlsx'
 import ProjectPicker, { type PickedProject } from '../projects/ProjectPicker'
 import {
-  addCategory, branchLabel, fmtDate, inr, loadBranchList, loadCategories, MODES, modeLabel, openProof,
+  addCategory, branchLabel, fmtDate, inr, loadBranchList, loadCategories, loadPayAccounts, modeLabel, openProof,
   PERIODS, removeExpense, removePurchase, saveExpense, savePurchase, syncSalaries, todayIST, uploadProof,
-  type BranchLite, type Category, type ExpenseRow, type PayMode, type PurchaseRow,
+  type BranchLite, type Category, type ExpenseRow, type PayAccount, type PurchaseRow,
 } from './financeUtils'
 
 /*
@@ -40,6 +40,8 @@ export default function CostsBoard({ initialTab = 'purchases' }: { initialTab?: 
 
   const [branches, setBranches] = useState<BranchLite[]>([])
   const [cats, setCats] = useState<Category[]>([])
+  const [accts, setAccts] = useState<PayAccount[]>([])
+  const [fromF, setFromF] = useState('all')
   const [purchases, setPurchases] = useState<PurchaseRow[]>([])
   const [expenses, setExpenses] = useState<ExpenseRow[]>([])
   const [loading, setLoading] = useState(true)
@@ -60,8 +62,8 @@ export default function CostsBoard({ initialTab = 'purchases' }: { initialTab?: 
 
   useEffect(() => {
     void (async () => {
-      const [b, c] = await Promise.all([loadBranchList(), loadCategories()])
-      setBranches(b); setCats(c)
+      const [b, c, a] = await Promise.all([loadBranchList(), loadCategories(), loadPayAccounts()])
+      setBranches(b); setCats(c); setAccts(a)
     })()
   }, [])
 
@@ -101,11 +103,12 @@ export default function CostsBoard({ initialTab = 'purchases' }: { initialTab?: 
     return expenses.filter((r) => {
       if (!inBranch(r.branch_id)) return false
       if (catF !== 'all' && r.category_id !== catF) return false
+      if (fromF !== 'all' && (r.paid_from ?? '') !== (fromF === 'none' ? '' : fromF)) return false
       if (!t) return true
-      return [r.category, r.paid_to, r.note, r.reference].join(' ').toLowerCase().includes(t)
+      return [r.category, r.paid_to, r.paid_from, r.note, r.reference].join(' ').toLowerCase().includes(t)
     })
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [expenses, branchF, catF, q])
+  }, [expenses, branchF, catF, fromF, q])
 
   const unlinked = purchases.filter((r) => r.kind === 'job_work' && !r.project_id && inBranch(r.branch_id)).length
   const sumP = shownP.reduce((n, r) => n + Number(r.amount), 0)
@@ -121,6 +124,20 @@ export default function CostsBoard({ initialTab = 'purchases' }: { initialTab?: 
       if (!inBranch(r.branch_id)) continue
       if (!m.has(r.category_id)) m.set(r.category_id, { id: r.category_id, name: r.category, sum: 0 })
       m.get(r.category_id)!.sum += Number(r.amount)
+    }
+    return [...m.values()].sort((a, b) => b.sum - a.sum)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [expenses, branchF])
+
+  // Expenses by the account they were paid from — what each bank account
+  // and cash box gave out in the period. Old entries have no account.
+  const byFrom = useMemo(() => {
+    const m = new Map<string, { name: string; sum: number }>()
+    for (const r of expenses) {
+      if (!inBranch(r.branch_id) || r.source === 'payroll') continue
+      const k = r.paid_from ?? 'Not marked'
+      if (!m.has(k)) m.set(k, { name: k, sum: 0 })
+      m.get(k)!.sum += Number(r.amount) + Number(r.gst_amount)
     }
     return [...m.values()].sort((a, b) => b.sum - a.sum)
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -177,16 +194,22 @@ export default function CostsBoard({ initialTab = 'purchases' }: { initialTab?: 
           name: 'Expenses',
           columns: [
             { header: 'Date', kind: 'date', width: 12 }, { header: 'Category', width: 20 }, { header: 'Branch', width: 10 },
-            { header: 'Paid to', width: 22 }, { header: 'Mode', width: 12 }, { header: 'Reference', width: 18 },
+            { header: 'Paid to', width: 22 }, { header: 'Paid from', width: 16 }, { header: 'Mode', width: 12 }, { header: 'Reference', width: 18 },
             { header: 'Amount without GST', kind: 'money', width: 16 }, { header: 'GST', kind: 'money', width: 12 },
             { header: 'Note', width: 30 }, { header: 'From', width: 10 },
           ],
           rows: shownE.map((r) => [
             r.spent_on, r.category, r.branch_code ?? r.branch_name ?? 'Company-wide', r.paid_to ?? '',
-            r.mode ? modeLabel(r.mode) : '', r.reference ?? '', Number(r.amount), Number(r.gst_amount),
+            r.paid_from ?? '', r.mode ? modeLabel(r.mode) : '', r.reference ?? '', Number(r.amount), Number(r.gst_amount),
             r.note ?? '', r.source === 'payroll' ? 'Payroll' : 'Entered',
           ]),
-          total: ['Total', `${shownE.length} expenses`, null, null, null, null, sumE, gstE, null, null],
+          total: ['Total', `${shownE.length} expenses`, null, null, null, null, null, sumE, gstE, null, null],
+        },
+        {
+          name: 'By account',
+          columns: [{ header: 'Paid from', width: 20 }, { header: 'Amount', kind: 'money', width: 16 }],
+          rows: byFrom.map((c) => [c.name, c.sum]),
+          total: ['Total', byFrom.reduce((n, c) => n + c.sum, 0)],
         },
         {
           name: 'By category',
@@ -271,6 +294,13 @@ export default function CostsBoard({ initialTab = 'purchases' }: { initialTab?: 
           {branches.map((b) => <option key={b.id} value={b.id}>{branchLabel(b)}</option>)}
           <option value="none">{tab === 'expenses' ? 'Company-wide' : 'No branch'}</option>
         </select>
+        {tab === 'expenses' && (
+          <select value={fromF} onChange={(e) => setFromF(e.target.value)} aria-label="Paid from" className={pick}>
+            <option value="all">Every account</option>
+            {accts.map((a) => <option key={a.id} value={a.name}>{a.name}</option>)}
+            <option value="none">Not marked</option>
+          </select>
+        )}
         <div className="relative min-w-[180px] flex-1">
           <Search size={15} className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-gray-500" />
           <input
@@ -428,7 +458,11 @@ export default function CostsBoard({ initialTab = 'purchases' }: { initialTab?: 
                       <td className={`${td} text-xs text-gray-400`}>{r.branch_code ?? r.branch_name ?? 'Company-wide'}</td>
                       <td className={`${td} text-xs text-gray-400`}>
                         {r.paid_to ?? '—'}
-                        {r.mode && <span className="block text-gray-600">{modeLabel(r.mode)}{r.reference ? ` · ${r.reference}` : ''}</span>}
+                        {(r.paid_from || r.mode) && (
+                          <span className="block text-gray-600">
+                            {r.paid_from ? `from ${r.paid_from}` : modeLabel(r.mode!)}{r.reference ? ` · ${r.reference}` : ''}
+                          </span>
+                        )}
                       </td>
                       <td className={`${td} whitespace-nowrap text-right tabular-nums text-white`}>{inr(r.amount)}</td>
                       <td className={`${td} whitespace-nowrap text-right tabular-nums text-gray-500`}>{Number(r.gst_amount) > 0 ? inr(r.gst_amount) : '—'}</td>
@@ -479,6 +513,7 @@ export default function CostsBoard({ initialTab = 'purchases' }: { initialTab?: 
           branches={branches}
           cats={cats}
           onCats={setCats}
+          accts={accts}
           onClose={() => setEditE(null)}
           onSaved={() => { setEditE(null); setMsg({ ok: true, text: 'Expense saved.' }); void load() }}
         />
@@ -616,9 +651,9 @@ function PurchaseForm({ row, branches, onClose, onSaved }: {
   )
 }
 
-function ExpenseForm({ row, branches, cats, onCats, onClose, onSaved }: {
+function ExpenseForm({ row, branches, cats, onCats, accts, onClose, onSaved }: {
   row: ExpenseRow | null; branches: BranchLite[]; cats: Category[]; onCats: (c: Category[]) => void
-  onClose: () => void; onSaved: () => void
+  accts: PayAccount[]; onClose: () => void; onSaved: () => void
 }) {
   const [on, setOn] = useState(row?.spent_on ?? todayIST())
   const [branch, setBranch] = useState(row?.branch_id ?? '')
@@ -626,7 +661,8 @@ function ExpenseForm({ row, branches, cats, onCats, onClose, onSaved }: {
   const [amount, setAmount] = useState(row ? String(row.amount) : '')
   const [gst, setGst] = useState(row ? String(row.gst_amount) : '0')
   const [paidTo, setPaidTo] = useState(row?.paid_to ?? '')
-  const [mode, setMode] = useState<PayMode | ''>(row?.mode ?? '')
+  // Which account it left. The database works out bank / cash from it.
+  const [paidFrom, setPaidFrom] = useState(row?.paid_from ?? '')
   const [ref, setRef] = useState(row?.reference ?? '')
   const [note, setNote] = useState(row?.note ?? '')
   const [newCat, setNewCat] = useState<string | null>(null)
@@ -651,7 +687,7 @@ function ExpenseForm({ row, branches, cats, onCats, onClose, onSaved }: {
     if ('error' in up) { setBusy(false); return setErr(up.error) }
     const r = await saveExpense({
       id: row?.id ?? null, spentOn: on, branch: branch || null, category: cat, amount: Number(amount),
-      gst: Number(gst) || 0, paidTo, mode, reference: ref, note, proofPath: up.path,
+      gst: Number(gst) || 0, paidTo, paidFrom, reference: ref, note, proofPath: up.path,
     })
     setBusy(false)
     if (!r.ok) return setErr(r.reason)
@@ -713,10 +749,13 @@ function ExpenseForm({ row, branches, cats, onCats, onClose, onSaved }: {
         </div>
         <div><label className={label}>Paid to</label><input value={paidTo} onChange={(e) => setPaidTo(e.target.value)} placeholder="Landlord, PGVCL…" className={input} /></div>
         <div>
-          <label className={label}>How paid</label>
-          <select value={mode} onChange={(e) => setMode(e.target.value as PayMode | '')} className={input}>
+          <label className={label}>Paid from</label>
+          <select value={paidFrom} onChange={(e) => setPaidFrom(e.target.value)} className={input}>
             <option value="">—</option>
-            {MODES.map((m) => <option key={m.key} value={m.key}>{m.label}</option>)}
+            {accts.map((a) => <option key={a.id} value={a.name}>{a.name}</option>)}
+            {/* An old entry whose account has since been switched off
+                still shows what it was. */}
+            {paidFrom && !accts.some((a) => a.name === paidFrom) && <option value={paidFrom}>{paidFrom}</option>}
           </select>
         </div>
       </div>

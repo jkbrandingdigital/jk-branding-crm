@@ -4,9 +4,10 @@ import { authUser } from '../../lib/auth'
 import { DateField } from '../DateField'
 import {
   addPayment, BILL_LABEL, decidePayment, decidePrice, deletePayment, fmtDate, inr, loadProjectMoney, MODES, withdrawPrice,
-  modeLabel, openProof, PAY_STATUS, PAYMENT_STATE, reopenPayment, setPaymentBill, setProjectGst, setProjectSplit, todayIST, uploadProof,
+  modeLabel, openProof, PAY_STATUS, PAYMENT_STATE, reopenPayment, setPaymentBill, setPaymentTds, setProjectGst, setProjectSplit, todayIST, uploadProof,
   type Bill, type PayMode, type ProjectMoney, type ProjectPayment,
 } from './financeUtils'
+import TdsField from './TdsField'
 
 /*
   What the client owes on this project, and what they have paid.
@@ -42,6 +43,11 @@ export default function ProjectPayments({
   const [note, setNote] = useState('')
   const [proof, setProof] = useState<File | null>(null)
   const [bill, setBill] = useState<Bill>('gst')
+  // TDS the client cut — Accounts writes it (Fin_F15): when adding a
+  // payment, or afterwards on one already in.
+  const [tds, setTds] = useState('')
+  const [tdsOn, setTdsOn] = useState<string | null>(null)
+  const [tdsEdit, setTdsEdit] = useState('')
 
   const [gstOpen, setGstOpen] = useState(false)
   const [gst, setGst] = useState('0')
@@ -87,7 +93,7 @@ export default function ProjectPayments({
     setBill(b)
     const l = billLeft(b)
     setAmount(l > 0 ? round2(l) : '')
-    setPaidOn(todayIST()); setMode('upi'); setRef(''); setNote(''); setProof(null); setErr('')
+    setPaidOn(todayIST()); setMode('upi'); setRef(''); setNote(''); setProof(null); setErr(''); setTds('')
     setAdding(true)
   }
 
@@ -113,8 +119,13 @@ export default function ProjectPayments({
     }
 
     const r = await addPayment({ project: projectId, amount: amt, paidOn, mode, reference: ref, note, proofPath, bill: bills ? bill : null })
+    if (!r.ok) { setBusy(''); return setErr(r.reason) }
+    const t = Number(tds) || 0
+    if (t > 0 && r.id) {
+      const s = await setPaymentTds(r.id, t)
+      if (!s.ok) { setBusy(''); setAdding(false); void after(); return setErr(`Payment saved, but the TDS was not: ${s.reason}`) }
+    }
     setBusy('')
-    if (!r.ok) return setErr(r.reason)
     setAdding(false)
     void after()
   }
@@ -175,6 +186,15 @@ export default function ProjectPayments({
     setBusy('')
     if (!r.ok) { void after(); return setErr(r.reason) }
     setGstOpen(false); setSplitOpen(false)
+    void after()
+  }
+
+  async function saveTds(p: ProjectPayment) {
+    setBusy(p.id); setErr('')
+    const r = await setPaymentTds(p.id, Number(tdsEdit) || 0)
+    setBusy('')
+    if (!r.ok) return setErr(r.reason)
+    setTdsOn(null)
     void after()
   }
 
@@ -345,7 +365,16 @@ export default function ProjectPayments({
         <div className="flex justify-between border-t border-[#242424] pt-1.5 font-semibold text-white">
           <dt>To collect</dt><dd className="tabular-nums">{inr(f.total, true)}</dd>
         </div>
-        <Line k="Received (confirmed)" v={inr(f.confirmed, true)} tone="text-green-400" />
+        {Number(f.tds ?? 0) > 0 ? (
+          <>
+            {/* The TDS settles the bill but never reached the bank, so the
+                two are shown apart and add up to what is settled. */}
+            <Line k="Received (confirmed)" v={inr(Number(f.confirmed) - Number(f.tds), true)} tone="text-green-400" />
+            <Line k="TDS cut by the client" v={inr(f.tds!, true)} tone="text-orange-300" />
+          </>
+        ) : (
+          <Line k="Received (confirmed)" v={inr(f.confirmed, true)} tone="text-green-400" />
+        )}
         {Number(f.waiting) > 0 && <Line k="Waiting for Accounts" v={inr(f.waiting, true)} tone="text-amber-300" />}
         <Line k="Still due" v={inr(Math.max(Number(f.due), 0), true)} tone={Number(f.due) > 1 ? 'text-red-400' : 'text-gray-300'} />
       </dl>
@@ -401,6 +430,9 @@ export default function ProjectPayments({
               <li key={p.id} className="rounded-lg border border-[#242424] bg-[#171717] px-3 py-2">
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="text-sm font-medium tabular-nums text-white">{inr(p.amount, true)}</span>
+                  {Number(p.tds ?? 0) > 0 && (
+                    <span className="rounded bg-orange-500/10 px-1.5 py-0.5 text-[10px] font-medium text-orange-300">+ TDS {inr(p.tds!, true)}</span>
+                  )}
                   <span className="text-xs text-gray-500">
                     {fmtDate(p.paid_on)} · {modeLabel(p.mode)}{p.reference && <> · <span className="font-mono">{p.reference}</span></>}
                   </span>
@@ -449,12 +481,27 @@ export default function ProjectPayments({
                         Mark: {BILL_LABEL[k]}
                       </button>
                     )))}
+                  {m.is_accounts && p.status !== 'rejected' && Number(f.gst_percent) > 0 && p.bill !== 'nongst' && tdsOn !== p.id && (
+                    <button onClick={() => { setTdsOn(p.id); setTdsEdit(Number(p.tds ?? 0) > 0 ? String(Number(p.tds)) : '') }} className={small}>
+                      {Number(p.tds ?? 0) > 0 ? 'Change TDS' : 'TDS'}
+                    </button>
+                  )}
                   {canDelete && (
                     <button onClick={() => act(p, 'delete')} disabled={busy === p.id} aria-label="Remove payment" className={`${small} hover:text-red-400`}>
                       <Trash2 size={12} />
                     </button>
                   )}
                 </div>
+
+                {tdsOn === p.id && (
+                  <div className="mt-2 flex flex-wrap items-center gap-2 rounded-md bg-[#141414] p-2">
+                    <TdsField compact value={tdsEdit} onChange={setTdsEdit} received={Number(p.amount)} gstPercent={Number(f.gst_percent)} />
+                    <button onClick={() => void saveTds(p)} disabled={busy === p.id} className="rounded-md bg-orange-500 px-2.5 py-1 text-xs font-medium text-white disabled:opacity-50">
+                      {busy === p.id ? <Loader2 size={11} className="animate-spin" /> : 'Save'}
+                    </button>
+                    <button onClick={() => setTdsOn(null)} aria-label="Cancel" className="text-gray-500 hover:text-white"><X size={14} /></button>
+                  </div>
+                )}
 
                 {asking?.id === p.id && (
                   <div className="mt-2 flex gap-2">
@@ -530,6 +577,11 @@ export default function ProjectPayments({
               <input value={ref} onChange={(e) => setRef(e.target.value)} className={`${input} font-mono`} />
             </div>
           </div>
+
+          {/* Accounts sees the bank, so Accounts writes the TDS. Not on W. */}
+          {m.is_accounts && Number(f.gst_percent) > 0 && !(bills && bill === 'nongst') && (
+            <TdsField value={tds} onChange={setTds} received={Number(amount) || 0} gstPercent={Number(f.gst_percent)} />
+          )}
 
           <div>
             <label className={label}>Note</label>

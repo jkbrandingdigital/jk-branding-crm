@@ -51,12 +51,12 @@ export function StatusChip({ status }: { status: AccountStatus }) {
 // Full screen on a phone, a dialog on a desktop. 100dvh, not 100vh (iOS).
 export function Modal({
   title, sub, onClose, children, footer, wide = false,
-}: { title: string; sub?: string; onClose: () => void; children: ReactNode; footer?: ReactNode; wide?: boolean }) {
+}: { title: string; sub?: string; onClose: () => void; children: ReactNode; footer?: ReactNode; wide?: boolean | 'xl' }) {
   return (
     <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/60 p-0 sm:items-center sm:p-4" onClick={onClose}>
       <div
         className={`flex max-h-[100dvh] w-full flex-col overflow-hidden bg-[#121212] sm:max-h-[92vh] sm:rounded-xl sm:border sm:border-[#2a2a2a] ${
-          wide ? 'sm:max-w-3xl' : 'sm:max-w-xl'
+          wide === 'xl' ? 'sm:max-w-6xl' : wide ? 'sm:max-w-3xl' : 'sm:max-w-xl'
         }`}
         onClick={(e) => e.stopPropagation()}
         role="dialog"

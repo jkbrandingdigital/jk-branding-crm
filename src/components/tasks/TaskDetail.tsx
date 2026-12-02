@@ -8,7 +8,7 @@ import { fmtDT, type Staff } from '../leads/leadUtils'
 import { RichHtml } from '../RichText'
 import { SHEET_BACKDROP, sheetPanel } from '../Sheet'
 import { CHANGE_SOURCES, currentAssignees, fmtTaskDT, mins, priorityOf, type Task, type TaskLabel, type TaskStage, type TimeStatus } from './taskUtils'
-import { hhmm, TaskTimerButton } from './WorkTimer'
+import { hhmm, startTask, TaskTimerButton } from './WorkTimer'
 import ExtraTimeRequest from './ExtraTimeRequest'
 
 type Tab = 'details' | 'comments' | 'files' | 'history'
@@ -150,6 +150,17 @@ export default function TaskDetail({
   const canClient = amSuper || canDo('task_close')
   const [chgMins, setChgMins] = useState(15)
   const sources = CHANGE_SOURCES.filter((c) => c.key !== 'client' || canClient)
+  // A live change starts its own clock straight away — the designer is
+  // already on the call. The round number comes back from task_add_change.
+  async function startLive(taskId: string, round: unknown) {
+    const n = Number(round)
+    if (!Number.isFinite(n) || n < 1) return
+    try {
+      await startTask(taskId, 'switched', { kind: 'change', no: n, piece: 1 })
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    }
+  }
   // A change on ONE piece — "Quantity 3 came back" — opens under that piece.
   const [pieceChange, setPieceChange] = useState<number | null>(null)
   const [pieceNote, setPieceNote] = useState('')
@@ -236,10 +247,11 @@ export default function TaskDetail({
   }
   async function childChange(childId: string, source: string) {
     setAdding(true)
-    const { error: e } = await supabase.rpc('task_add_change', { p_task: childId, p_source: source, p_note: null, p_mins: chgMins })
+    const { data: round, error: e } = await supabase.rpc('task_add_change', { p_task: childId, p_source: source, p_note: null, p_mins: chgMins })
     setAdding(false)
     setChangeFor(null)
     if (e) return setError(e.message)
+    if (source === 'live') await startLive(childId, round)
     await loadTime()
   }
   // A part's option taken back off — last of the piece, only while nothing
@@ -269,8 +281,16 @@ export default function TaskDetail({
     15m each — with no options and no changes. Everything else keeps
     options and changes as before.
   */
-  type Flags = { options: boolean; changes: boolean; oneTimer: boolean; unit: string; unitQty: number }
+  type Flags = { options: boolean; changes: boolean; oneTimer: boolean; unit: string; unitQty: number; extra: number; tracked: boolean }
   const [flags, setFlags] = useState<Record<string, Flags>>({})
+  /*
+    Extra time that was approved ("More time"), per task and per
+    Quantity: extraOf[taskId][piece]. Piece 0 = asked for the whole job.
+    The allowed time from the work type does not include it, so without
+    this the screen said "over by" even after the coordinator said yes —
+    while the points report already counted it.
+  */
+  const [extraOf, setExtraOf] = useState<Record<string, Record<number, number>>>({})
   // ONE request: the task, its parts, and each one's work-type rules come
   // back together (tasks.work_type_id → work_types is a foreign key).
   const loadMockOk = useCallback(async () => {
@@ -280,10 +300,10 @@ export default function TaskDetail({
     }
     const { data: rows } = await supabase
       .from('tasks')
-      .select('id, unit_qty, work_types(allows_mockup, allows_options, allows_changes, one_timer, unit)')
+      .select('id, unit_qty, extra_mins, work_types(allows_mockup, allows_options, allows_changes, one_timer, unit, time_as_spent)')
       .or(`id.eq.${task.id},parent_task_id.eq.${task.id}`)
       .is('deleted_at', null)
-    const list = (rows ?? []) as unknown as { id: string; unit_qty: number | null; work_types: W | W[] | null }[]
+    const list = (rows ?? []) as unknown as { id: string; unit_qty: number | null; extra_mins: number | null; work_types: W | W[] | null }[]
     const ok: Record<string, boolean> = {}
     const fl: Record<string, Flags> = {}
     for (const r of list) {
@@ -295,10 +315,39 @@ export default function TaskDetail({
         oneTimer: !!w?.one_timer,
         unit: (w?.unit ?? 'piece').trim() || 'piece',
         unitQty: Math.max(1, r.unit_qty ?? 1),
+        extra: Math.max(0, r.extra_mins ?? 0),
+        tracked: !!w?.time_as_spent,
       }
     }
     setMockOk(ok)
     setFlags(fl)
+    // Which Quantity the approved time was for. Only asked when some was
+    // approved, so most tasks cost no second request.
+    const withExtra = list.filter((r) => (r.extra_mins ?? 0) > 0).map((r) => r.id)
+    const ex: Record<string, Record<number, number>> = {}
+    if (withExtra.length > 0) {
+      const { data: reqs } = await supabase
+        .from('task_time_requests')
+        .select('task_id, piece_no, minutes')
+        .in('task_id', withExtra)
+        .eq('status', 'approved')
+      for (const q of (reqs ?? []) as { task_id: string; piece_no: number | null; minutes: number | null }[]) {
+        const pc = q.piece_no ?? 0
+        ex[q.task_id] = ex[q.task_id] ?? {}
+        ex[q.task_id][pc] = (ex[q.task_id][pc] ?? 0) + Math.max(0, q.minutes ?? 0)
+      }
+      // Whatever the request list could not account for (older grants,
+      // or rows this person may not read) is counted as whole-job time.
+      for (const id of withExtra) {
+        const total = fl[id]?.extra ?? 0
+        const known = Object.values(ex[id] ?? {}).reduce((a, b) => a + b, 0)
+        if (total > known) {
+          ex[id] = ex[id] ?? {}
+          ex[id][0] = (ex[id][0] ?? 0) + (total - known)
+        }
+      }
+    }
+    setExtraOf(ex)
   }, [task.id])
 
   useEffect(() => { void loadMockOk() }, [loadMockOk])
@@ -355,7 +404,7 @@ export default function TaskDetail({
   // into the history, which is the only guard this needs.
   async function addChange(source: string) {
     setAdding(true)
-    const { error: e } = await supabase.rpc('task_add_change', {
+    const { data: round, error: e } = await supabase.rpc('task_add_change', {
       p_task: task.id,
       p_source: source,
       p_note: changeNote.trim() || null,
@@ -365,6 +414,7 @@ export default function TaskDetail({
     setChangeOpen(false)
     setChangeNote('')
     if (e) return setError(e.message)
+    if (source === 'live') await startLive(task.id, round)
     await loadTime()
     onChanged()
   }
@@ -373,7 +423,7 @@ export default function TaskDetail({
   // with its own Start, so the time is on the post that came back.
   async function addPieceChange(piece: number, source: string) {
     setAdding(true)
-    const { error: e } = await supabase.rpc('task_add_change', {
+    const { data: round, error: e } = await supabase.rpc('task_add_change', {
       p_task: task.id,
       p_source: source,
       p_note: pieceNote.trim() || null,
@@ -384,6 +434,7 @@ export default function TaskDetail({
     setPieceChange(null)
     setPieceNote('')
     if (e) return setError(e.message)
+    if (source === 'live') await startLive(task.id, round)
     await loadTime()
     onChanged()
   }
@@ -634,13 +685,35 @@ export default function TaskDetail({
   // "Banner", "Page" — whatever one of them is called in Settings.
   const unitName = (status?.unit ?? 'piece').replace(/^./, (c) => c.toUpperCase())
   // This task's own rules (festival greetings: one timer, no options, no changes).
-  const me1: Flags = flags[task.id] ?? { options: true, changes: true, oneTimer: false, unit: 'piece', unitQty: 1 }
+  const me1: Flags = flags[task.id] ?? { options: true, changes: true, oneTimer: false, unit: 'piece', unitQty: 1, extra: 0, tracked: false }
   const oneTimer = me1.oneTimer
 
   const isContainer = (status?.child_count ?? 0) > 0
-  const shownAllowed = isContainer ? (status?.rolled_allowed_mins ?? 0) : (status?.allowed_mins ?? 0)
+  // "Where the time went" is on screen (a single job with its own clock).
+  const timeCard = parts.length > 0 && !isGroupTask && !isContainer
+  const workAllowed = isContainer ? (status?.rolled_allowed_mins ?? 0) : (status?.allowed_mins ?? 0)
+  // Approved extra time: this task's own, plus its parts' when it is a container.
+  const shownExtra = isContainer
+    ? Object.values(flags).reduce((a, f) => a + (f?.extra ?? 0), 0)
+    : me1.extra
+  // Plan / Calendar: no fixed time — what is spent is what is allowed,
+  // so there is no "of", no "over" and no "More time".
+  const shownAllowed = me1.tracked && !isContainer ? 0 : workAllowed > 0 ? workAllowed + shownExtra : 0
   const shownSpent = isContainer ? Math.round((status?.rolled_spent_secs ?? 0) / 60) : spentMins
   const shownOver = shownAllowed > 0 && shownSpent > shownAllowed
+  /*
+    The extra time for one line of "Where the time went". It sits on the
+    first option of its Quantity; time asked for the whole job sits on
+    the first option of Quantity 1 when the job has one Quantity, and
+    otherwise stays in the total above only.
+  */
+  const extraForPart = (taskId: string, pt: { part_kind: string | null; piece_no: number | null; part_no: number | null }, pieces: number) => {
+    if (pt.part_kind !== 'option' || (pt.part_no ?? 1) !== 1) return 0
+    const byPiece = extraOf[taskId]
+    if (!byPiece) return 0
+    const piece = pt.piece_no ?? 1
+    return (byPiece[piece] ?? 0) + (piece === 1 && pieces <= 1 ? (byPiece[0] ?? 0) : 0)
+  }
 
   /*
     A label and its value.
@@ -704,7 +777,12 @@ export default function TaskDetail({
                       below, which is where that question belongs. */}
                   {' · '}
                   <span style={{ color: shownOver ? (dark ? '#fca5a5' : '#991b1b') : (dark ? '#6ee7b7' : '#065f46') }}>
-                    {mins(shownSpent)} of {mins(shownAllowed)}
+                    {me1.tracked && !isContainer
+                      ? <>{mins(shownSpent)} · time as spent</>
+                      : <>{mins(shownSpent)} of {mins(shownAllowed)}</>}
+                    {!me1.tracked && shownExtra > 0 && workAllowed > 0 && (
+                      <span className="text-gray-500"> ({mins(workAllowed)} + {mins(shownExtra)} extra)</span>
+                    )}
                     {shownOver && <> · over by {mins(shownSpent - shownAllowed)}</>}
                   </span>
                   {isContainer && <span className="text-gray-500"> across its pieces</span>}
@@ -718,15 +796,15 @@ export default function TaskDetail({
           <div className="flex shrink-0 items-center gap-2">
             {/* Next to the timer, because that is where someone looks the
                 moment the allowed time runs out. */}
-            <ExtraTimeRequest
+            {!me1.tracked && <ExtraTimeRequest
               taskId={task.id}
-              allowedMins={status?.allowed_mins ?? null}
+              allowedMins={status?.allowed_mins != null ? status.allowed_mins + me1.extra : null}
               spentMins={spentMins}
               locked={locked}
               onChanged={loadTime}
               pieces={(status?.child_count ?? 0) === 0 ? Math.max(status?.work_qty ?? 1, 1) : 1}
               unitName={unitName}
-            />
+            />}
             {/* A split task has no clock of its own: the work is in its
                 pieces, and a timer here would count one banner twice. */}
             {!locked && (status?.child_count ?? 0) === 0 && (
@@ -945,7 +1023,9 @@ export default function TaskDetail({
                               <ul className="mt-2 space-y-1.5 border-l border-[#2a2a2a] pl-3">
                                 {kps.map((pt) => {
                                   const spentM = pt.spent_secs / 60
-                                  const over = pt.allowed_mins > 0 && spentM > pt.allowed_mins
+                                  const kExtra = extraForPart(k.id, pt, 1)
+                                  const kAllowed = flags[k.id]?.tracked && pt.part_kind === 'option' ? 0 : pt.allowed_mins > 0 ? pt.allowed_mins + kExtra : 0
+                                  const over = kAllowed > 0 && spentM > kAllowed
                                   return (
                                     <li
                                       key={`${k.id}-${pt.part_kind ?? 'none'}-${pt.piece_no ?? 0}-${pt.part_no ?? 0}`}
@@ -964,7 +1044,8 @@ export default function TaskDetail({
                                         <span style={{ color: over ? (dark ? '#fca5a5' : '#991b1b') : (dark ? '#d1d5db' : '#4b4536') }}>
                                           {hhmm(pt.spent_secs)}
                                         </span>
-                                        {pt.allowed_mins > 0 && <span className="text-gray-500"> of {mins(pt.allowed_mins)}</span>}
+                                        {kAllowed > 0 && <span className="text-gray-500"> of {mins(kAllowed)}</span>}
+                                        {kExtra > 0 && <span className="text-[11px] text-green-500"> (+{mins(kExtra)} extra)</span>}
                                       </span>
                                       {!locked && pt.part_kind && (
                                         <TaskTimerButton
@@ -1155,20 +1236,89 @@ export default function TaskDetail({
                 </div>
               )}
 
-              {parts.length > 0 && !isGroupTask && (status?.child_count ?? 0) === 0 && (
+              {timeCard && (
                 <div className="mb-5 overflow-hidden rounded-lg border border-[#242424]">
-                  <div className="border-b border-[#242424] bg-[#171717] px-4 py-2">
-                    <p className="text-xs font-medium text-gray-300">Where the time went</p>
-                    <p className="mt-0.5 text-[11px] text-gray-500">
-                      {oneTimer
-                        ? 'One timer for the whole lot. Change the count with the pencil — the time moves with it.'
-                        : 'Start the option you are working on, so each one carries its own time.'}
-                    </p>
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-2 border-b border-[#242424] bg-[#171717] px-4 py-2">
+                    <div className="min-w-0 flex-1">
+                      <p className="text-xs font-medium text-gray-300">Where the time went</p>
+                      <p className="mt-0.5 text-[11px] text-gray-500">
+                        {oneTimer
+                          ? 'One timer for the whole lot. Change the count with the pencil — the time moves with it.'
+                          : 'Start the option you are working on, so each one carries its own time.'}
+                      </p>
+                    </div>
+                    {/* Same three buttons as a group's part: + option,
+                        + mockup, Changes. Each adds its own line and time. */}
+                    {!locked && status?.work_type && (
+                      <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                        {canEdit && me1.options && Math.max(status?.work_qty ?? 1, 1) === 1 && (
+                          <button
+                            onClick={() => addOption(1)}
+                            disabled={adding}
+                            className="rounded-lg border border-[#2a2a2a] px-2.5 py-1 text-xs text-gray-300 hover:border-orange-500/60 hover:text-orange-300 disabled:opacity-50"
+                          >
+                            + option
+                          </button>
+                        )}
+                        {canEdit && mockOk[task.id] && (
+                          <button
+                            onClick={() => mockupOn(task.id, true)}
+                            disabled={adding}
+                            className="rounded-lg border border-[#2a2a2a] px-2.5 py-1 text-xs text-gray-300 hover:border-sky-500/60 hover:text-sky-300 disabled:opacity-50"
+                          >
+                            + mockup
+                          </button>
+                        )}
+                        {me1.changes && (
+                          <button
+                            onClick={() => setChangeOpen((o) => !o)}
+                            className="rounded-lg border border-[#2a2a2a] px-2.5 py-1 text-xs text-gray-300 hover:border-amber-500/60 hover:text-amber-300"
+                          >
+                            {changeOpen ? 'Cancel' : 'Changes'}
+                          </button>
+                        )}
+                      </div>
+                    )}
                   </div>
+                  {!locked && status?.work_type && me1.changes && changeOpen && (
+                    <div className="border-b border-[#242424] px-4 py-2.5">
+                    {changeOpen && (
+                          <div className="space-y-2 rounded-lg border border-[#2a2a2a] bg-[#171717] p-3">
+                            <input
+                              value={changeNote}
+                              onChange={(e) => setChangeNote(e.target.value)}
+                              placeholder="What has to change? (optional)"
+                              className="w-full rounded-lg border border-[#2a2a2a] bg-[#1a1a1a] px-3 py-2 text-sm text-white placeholder:text-gray-600 focus:border-orange-500 focus:outline-none"
+                            />
+                            <div className="flex flex-wrap gap-2">
+                              {canClient && <ChangeSize value={chgMins} onChange={setChgMins} />}
+    {sources.map((c) => (
+                                <button
+                                  key={c.key}
+                                  onClick={() => addChange(c.key)}
+                                  disabled={adding}
+                                  className="flex items-center gap-1.5 rounded-lg border border-[#2a2a2a] px-3 py-1.5 text-xs text-gray-300 hover:text-white disabled:opacity-50"
+                                >
+                                  {adding && <Loader2 className="h-3 w-3 animate-spin" />}
+                                  {c.key === 'client' ? `${c.label} · ${mins(chgMins)}` : c.label}
+                                </button>
+                              ))}
+                            </div>
+                            <p className="text-xs text-gray-600">
+                              {canClient
+                                ? "Pick how big the client's change is — that is the time it is allowed, and time past it counts as over. Live with client: the timer starts now and the time spent is what it allows. Our own mistake adds none. Your name goes on the record."
+                                : "Only the coordinator records a change the client asked for — tell them. Client sitting with you or on UltraViewer? Press Live with client — the timer starts and the coordinator is told. Our own mistake adds no time."}
+                            </p>
+                          </div>
+                        )}
+                    </div>
+                  )}
                   <ul>
                     {parts.map((pt) => {
                       const spent = pt.spent_secs / 60
-                      const partOver = pt.allowed_mins > 0 && spent > pt.allowed_mins
+                      const ptExtra = extraForPart(task.id, pt, Math.max(status?.work_qty ?? 1, 1))
+                      const ptAllowed = me1.tracked && pt.part_kind === 'option' ? 0 : pt.allowed_mins > 0 ? pt.allowed_mins + ptExtra : 0
+                      const partOver = ptAllowed > 0 && spent > ptAllowed
                       return (
                         <li
                           key={`${pt.part_kind ?? 'none'}-${pt.piece_no ?? 0}-${pt.part_no ?? 0}`}
@@ -1214,8 +1364,11 @@ export default function TaskDetail({
                                 measure against — our own change round, or old
                                 time with no option. Showing "of 0m" there
                                 would read as a failure that never happened. */}
-                            {pt.allowed_mins > 0 && (
-                              <span className="text-gray-500"> of {mins(pt.allowed_mins)}</span>
+                            {ptAllowed > 0 && (
+                              <span className="text-gray-500"> of {mins(ptAllowed)}</span>
+                            )}
+                            {ptExtra > 0 && (
+                              <span className="text-[11px] text-green-500"> (+{mins(ptExtra)} extra)</span>
                             )}
                           </span>
                           {pt.sittings > 0 && (
@@ -1351,10 +1504,10 @@ export default function TaskDetail({
                       of one and one of the other, and the screen has to
                       be able to say that. */}
                   {canEdit && !locked && status?.work_type && (status?.child_count ?? 0) === 0
-                    && (me1.options || mockOk[task.id]) && (
+                    && me1.options && Math.max(status?.work_qty ?? 1, 1) > 1 && (
                     <div className="border-t border-[#242424] bg-[#141414] px-4 py-2.5">
                       <p className="mb-2 text-[11px] text-gray-500">
-                        A new option or mockup adds its own time to this job.
+                        A new option for one {unitName.toLowerCase()} adds its own time to this job.
                       </p>
                       <div className="flex flex-wrap gap-1.5">
                         {me1.options && Array.from({ length: Math.max(status?.work_qty ?? 1, 1) }, (_, i) => i + 1).map((pc) => {
@@ -1373,18 +1526,6 @@ export default function TaskDetail({
                             </button>
                           )
                         })}
-                        {/* One mockup at a time, for the whole job — only for
-                            work that has mockups at all. */}
-                        {mockOk[task.id] && (
-                          <button
-                            onClick={() => mockupOn(task.id, true)}
-                            disabled={adding}
-                            className="flex items-center gap-1.5 rounded-lg border border-[#2a2a2a] px-2.5 py-1 text-xs text-gray-300 hover:border-sky-500/60 hover:text-sky-300 disabled:opacity-50"
-                          >
-                            {adding ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Plus className="h-3.5 w-3.5" />}
-                            Add mockup {parts.filter((x) => x.part_kind === 'mockup').length + 1}
-                          </button>
-                        )}
                       </div>
                     </div>
                   )}
@@ -1420,7 +1561,7 @@ export default function TaskDetail({
               {/* The job came back. Saying who asked for it is the whole
                   point — a client's change is not the designer's fault, and
                   our own mistake does not earn extra time. */}
-              {status?.work_type && !locked && me1.changes &&
+              {status?.work_type && me1.changes && (status.change_rounds > 0 || !timeCard) &&
                 row(
                   'Changes',
                   <div className="space-y-2">
@@ -1435,42 +1576,45 @@ export default function TaskDetail({
                           </span>
                         )}
                       </span>
-                      <button
-                        onClick={() => setChangeOpen((o) => !o)}
-                        className="rounded-lg border border-[#2a2a2a] px-2.5 py-1 text-xs text-gray-300 hover:border-amber-500/60 hover:text-amber-300"
-                      >
-                        {changeOpen ? 'Cancel' : 'Changes came in'}
-                      </button>
+                      {/* With the time card on screen the button lives there,
+                          next to + option and + mockup, like a group's parts. */}
+                      {!timeCard && !locked && (
+                        <button
+                          onClick={() => setChangeOpen((o) => !o)}
+                          className="rounded-lg border border-[#2a2a2a] px-2.5 py-1 text-xs text-gray-300 hover:border-amber-500/60 hover:text-amber-300"
+                        >
+                          {changeOpen ? 'Cancel' : 'Changes came in'}
+                        </button>
+                      )}
                     </div>
-
-                    {changeOpen && (
-                      <div className="space-y-2 rounded-lg border border-[#2a2a2a] bg-[#171717] p-3">
-                        <input
-                          value={changeNote}
-                          onChange={(e) => setChangeNote(e.target.value)}
-                          placeholder="What has to change? (optional)"
-                          className="w-full rounded-lg border border-[#2a2a2a] bg-[#1a1a1a] px-3 py-2 text-sm text-white placeholder:text-gray-600 focus:border-orange-500 focus:outline-none"
-                        />
-                        <div className="flex flex-wrap gap-2">
-                          {canClient && <ChangeSize value={chgMins} onChange={setChgMins} />}
-{sources.map((c) => (
-                            <button
-                              key={c.key}
-                              onClick={() => addChange(c.key)}
-                              disabled={adding}
-                              className="flex items-center gap-1.5 rounded-lg border border-[#2a2a2a] px-3 py-1.5 text-xs text-gray-300 hover:text-white disabled:opacity-50"
-                            >
-                              {adding && <Loader2 className="h-3 w-3 animate-spin" />}
-                              {c.key === 'client' ? `${c.label} · ${mins(chgMins)}` : c.label}
-                            </button>
-                          ))}
+                    {!timeCard && !locked && changeOpen && (
+                        <div className="space-y-2 rounded-lg border border-[#2a2a2a] bg-[#171717] p-3">
+                          <input
+                            value={changeNote}
+                            onChange={(e) => setChangeNote(e.target.value)}
+                            placeholder="What has to change? (optional)"
+                            className="w-full rounded-lg border border-[#2a2a2a] bg-[#1a1a1a] px-3 py-2 text-sm text-white placeholder:text-gray-600 focus:border-orange-500 focus:outline-none"
+                          />
+                          <div className="flex flex-wrap gap-2">
+                            {canClient && <ChangeSize value={chgMins} onChange={setChgMins} />}
+  {sources.map((c) => (
+                              <button
+                                key={c.key}
+                                onClick={() => addChange(c.key)}
+                                disabled={adding}
+                                className="flex items-center gap-1.5 rounded-lg border border-[#2a2a2a] px-3 py-1.5 text-xs text-gray-300 hover:text-white disabled:opacity-50"
+                              >
+                                {adding && <Loader2 className="h-3 w-3 animate-spin" />}
+                                {c.key === 'client' ? `${c.label} · ${mins(chgMins)}` : c.label}
+                              </button>
+                            ))}
+                          </div>
+                          <p className="text-xs text-gray-600">
+                            {canClient
+                              ? "Pick how big the client's change is — that is the time it is allowed, and time past it counts as over. Live with client: the timer starts now and the time spent is what it allows. Our own mistake adds none. Your name goes on the record."
+                              : "Only the coordinator records a change the client asked for — tell them. Client sitting with you or on UltraViewer? Press Live with client — the timer starts and the coordinator is told. Our own mistake adds no time."}
+                          </p>
                         </div>
-                        <p className="text-xs text-gray-600">
-                          {canClient
-                            ? "Pick how big the client's change is — that is the time it is allowed, and time past it counts as over. Our own mistake adds none. Your name goes on the record."
-                            : "Only the coordinator records a change the client asked for — tell them. Our own mistake adds no time. Your name goes on the record."}
-                        </p>
-                      </div>
                     )}
                   </div>,
                 )}

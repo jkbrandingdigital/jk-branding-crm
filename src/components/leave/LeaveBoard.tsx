@@ -57,6 +57,15 @@ type Person = { id: string; full_name: string; emp_code: string }
 // One person's day, as the register has it. Only what a dot needs.
 type Mark = { user_id: string; work_date: string; status: string; is_late: boolean; check_in: string | null }
 
+// A working day with no scan and no approved leave (Hr_HR45), from the
+// same absent_days() that payroll cuts from — so a red square here is
+// exactly a day that costs money on the payslip.
+type Absent = { user_id: string; work_date: string; asked: boolean; ask_state: string | null; cut: number }
+
+// Holidays for every branch, so Diwali reads as a holiday on the board
+// and not as four empty squares.
+type Hol = { holiday_on: string; name: string; branch_id: string | null }
+
 // Everybody's days for the month. The API hands back at most 1000 rows a
 // call, and 40 people make 1200 rows in a month, so it is read in pages.
 async function marksFor(from: string, to: string) {
@@ -79,23 +88,36 @@ async function marksFor(from: string, to: string) {
 
 // What a day without leave looks like on the board: a tile, toned by
 // what happened. Present is quiet on purpose — it is most days, and the
-// page is for the days that are not.
-function markOf(m: Mark | undefined, future: boolean) {
-  if (future) return { cls: 'border border-dashed border-[#232323]', word: 'Not yet' }
-  if (!m) return { cls: 'bg-[#1a1a1a]', word: 'Nothing recorded' }
-  if (m.status === 'Absent') return { cls: 'bg-red-500/45', word: 'Absent' }
+// page is for the days that are not: late in peach, away in red.
+// Orange family throughout, the same as the HR dashboard and My day.
+function markOf(m: Mark | undefined, future: boolean, away?: Absent, hol?: string) {
+  if (hol) return { cls: 'bg-violet-500/25', word: `Holiday · ${hol}` }
+  if (future) return { cls: 'border border-dashed border-gray-500/25', word: 'Not yet' }
+  if (away) {
+    const why = !away.asked ? 'no leave asked'
+      : away.ask_state === 'Waiting' ? 'leave asked, not yet approved'
+      : away.ask_state === 'Refused' ? 'leave refused'
+      : away.ask_state === 'Cancelled' ? 'leave cancelled'
+      : 'no approved leave'
+    return {
+      cls: away.asked ? 'bg-red-500/40 ring-1 ring-inset ring-red-400/70' : 'bg-red-500/70',
+      word: `Absent · ${why} · ${wholeRupees(away.cut)} cut`,
+    }
+  }
+  if (!m) return { cls: 'bg-gray-500/10', word: 'Nothing recorded' }
+  if (m.status === 'Absent') return { cls: 'bg-red-500/70', word: 'Absent' }
   if (m.status === 'Leave') return { cls: 'bg-sky-500/45', word: 'Leave' }
   if (m.status === 'Holiday') return { cls: 'bg-violet-500/25', word: 'Holiday' }
-  if (m.status === 'Weekly off') return { cls: 'border border-[#242424]', word: 'Weekly off' }
+  if (m.status === 'Weekly off') return { cls: 'border border-gray-500/25', word: 'Weekly off' }
   if (m.status === 'Half day') {
-    return { cls: '', style: { background: 'linear-gradient(135deg, rgba(251,191,36,.7) 50%, rgba(34,197,94,.22) 50%)' }, word: 'Half day' }
+    return { cls: '', style: { background: 'linear-gradient(135deg, rgba(253,186,116,.95) 50%, rgba(249,115,22,.3) 50%)' }, word: 'Half day' }
   }
   if (m.check_in) {
     return m.is_late
-      ? { cls: 'bg-amber-400/80', word: 'Late' }
-      : { cls: 'bg-green-500/25', word: 'Present' }
+      ? { cls: 'bg-orange-300', word: 'Late' }
+      : { cls: 'bg-orange-500/35', word: 'Present' }
   }
-  return { cls: 'bg-[#1a1a1a]', word: m.status }
+  return { cls: 'bg-gray-500/10', word: m.status }
 }
 
 const timeOf = (iso: string | null) =>
@@ -201,6 +223,8 @@ export default function LeaveBoard() {
   const [away, setAway] = useState<Away[]>([])
   const [people, setPeople] = useState<Person[]>([])
   const [marks, setMarks] = useState<Mark[]>([])
+  const [absents, setAbsents] = useState<Absent[]>([])
+  const [hols, setHols] = useState<Hol[]>([])
   // '' = everybody on the board; an id = that person's month, in full.
   const [person, setPerson] = useState('')
   // Folded by default: the figures matter, but they are not what HR
@@ -252,7 +276,14 @@ export default function LeaveBoard() {
     setRows((b.data ?? []) as unknown as Row[])
     setAway((a.data ?? []) as unknown as Away[])
     setPeople((p.data ?? []) as unknown as Person[])
-    setMarks(await marksFor(first, lastStr))
+    const [m, ab, h] = await Promise.all([
+      marksFor(first, lastStr),
+      supabase.rpc('absence_month', { p_month: first }),
+      supabase.rpc('holidays_list', { p_year: Number(first.slice(0, 4)) }),
+    ])
+    setMarks(m)
+    setAbsents((ab.data ?? []) as unknown as Absent[])
+    setHols(((h.data ?? []) as unknown as Hol[]).filter((x) => !x.branch_id))
   }, [first, lastStr])
 
   useEffect(() => { load() }, [load])
@@ -362,18 +393,34 @@ export default function LeaveBoard() {
     return g
   }, [marks])
 
-  // Present / late / absent per person, from the register.
+  const absentAt = useMemo(() => {
+    const g = new Map<string, Map<string, Absent>>()
+    for (const a of absents) {
+      const mine = g.get(a.user_id) ?? new Map<string, Absent>()
+      g.set(a.user_id, mine)
+      mine.set(a.work_date, a)
+    }
+    return g
+  }, [absents])
+
+  const holOn = useMemo(() => new Map(hols.map((h) => [h.holiday_on, h.name])), [hols])
+
+  // Present / late from the register; absent from absence_month, the
+  // same count the payslip uses.
   const countsOf = useMemo(() => {
     const c = new Map<string, { inn: number; late: number; absent: number }>()
-    for (const m of marks) {
-      const x = c.get(m.user_id) ?? { inn: 0, late: 0, absent: 0 }
-      if (m.check_in) x.inn++
-      if (m.is_late) x.late++
-      if (m.status === 'Absent') x.absent++
-      c.set(m.user_id, x)
+    const of = (id: string) => {
+      const x = c.get(id) ?? { inn: 0, late: 0, absent: 0 }
+      c.set(id, x)
+      return x
     }
+    for (const m of marks) {
+      if (m.check_in) of(m.user_id).inn++
+      if (m.is_late) of(m.user_id).late++
+    }
+    for (const a of absents) of(a.user_id).absent++
     return c
-  }, [marks])
+  }, [marks, absents])
 
   const awayCut = away.reduce((t, a) => t + Number(a.cut), 0)
   const onLeave = [...grid.keys()].length
@@ -653,8 +700,11 @@ export default function LeaveBoard() {
                     >
                       <span className="block text-[10px] text-gray-600">{'SMTWTFS'[wd]}</span>
                       <span
+                        title={holOn.get(d)}
                         className={`mx-auto mt-0.5 grid h-6 w-6 place-items-center rounded-full tabular-nums ${
-                          d === today ? 'bg-orange-500 font-semibold text-white' : wd === 0 ? 'text-gray-600' : 'text-gray-300'}`}
+                          d === today ? 'bg-orange-500 font-semibold text-white'
+                          : holOn.has(d) ? 'bg-violet-500/20 text-violet-300'
+                          : wd === 0 ? 'text-gray-600' : 'text-gray-300'}`}
                       >
                         {n}
                       </span>
@@ -709,7 +759,7 @@ export default function LeaveBoard() {
                       const base = `h-10 border-b border-[#1a1a1a] p-0 ${d === today ? 'bg-orange-500/[0.06]' : ''}`
                       if (!r) {
                         const m = markAt.get(p.id)?.get(d)
-                        const mk = markOf(m, d > today)
+                        const mk = markOf(m, d > today, absentAt.get(p.id)?.get(d), holOn.get(d))
                         const tip = [longDay(d), mk.word, m?.check_in ? `in ${timeOf(m.check_in)}` : ''].filter(Boolean).join(' · ')
                         return (
                           <td key={d} className={base}>
@@ -782,13 +832,14 @@ export default function LeaveBoard() {
 
         {/* What the tiles mean */}
         <ul className="flex flex-wrap items-center gap-x-4 gap-y-2 border-t border-[#1f1f1f] px-5 py-3 text-[11px] text-gray-500">
-          <Key cls="bg-green-500/25" word="Present" />
-          <Key cls="bg-amber-400/80" word="Late" />
-          <Key cls="bg-red-500/45" word="Absent" />
+          <Key cls="bg-orange-500/35" word="Present" />
+          <Key cls="bg-orange-300" word="Late" />
+          <Key cls="bg-red-500/70" word="Absent, no leave asked" />
+          <Key cls="bg-red-500/40 ring-1 ring-inset ring-red-400/70" word="Absent, leave not approved" />
           <Key cls="bg-violet-500/25" word="Holiday" />
           <Key cls={barCls('Approved')} word="Leave" />
           <Key style={barStyle('Waiting')} word="Leave waiting on you" />
-          <Key cls="border border-dashed border-[#2a2a2a]" word="Not yet" />
+          <Key cls="border border-dashed border-gray-500/25" word="Not yet" />
           {showClosed && <Key cls={barCls('Refused')} word="Refused" />}
           <li className="w-full text-gray-600 lg:ml-auto lg:w-auto">Tap a leave for its details, a name for the whole month.</li>
         </ul>

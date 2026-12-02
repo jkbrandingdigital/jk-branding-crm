@@ -4,9 +4,10 @@ import { supabase } from '../../lib/supabase'
 import { DateField } from '../DateField'
 import { downloadXlsx } from '../../lib/xlsx'
 import {
-  BILL_LABEL, decidePayment, fmtDate, inr, modeLabel, monthRange, openProof, PAYMENT_STATE, reopenPayment,
+  BILL_LABEL, decidePayment, fmtDate, inr, modeLabel, monthRange, openProof, PAYMENT_STATE, reopenPayment, setPaymentTds,
   type InboxRow, type PaymentState,
 } from './financeUtils'
+import TdsField from './TdsField'
 
 /*
   Payments to confirm.
@@ -33,6 +34,11 @@ export default function PaymentsInbox() {
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null)
   const [asking, setAsking] = useState<{ id: string; kind: 'reject' | 'reopen' } | null>(null)
   const [why, setWhy] = useState('')
+  // Confirming a GST payment asks, in place, whether the client cut TDS.
+  // The same box opens later on a confirmed one, when a certificate shows
+  // a TDS nobody knew about at the time.
+  const [tdsFor, setTdsFor] = useState<{ id: string; confirm: boolean } | null>(null)
+  const [tds, setTds] = useState('')
 
   useEffect(() => {
     if (!msg) return
@@ -52,12 +58,39 @@ export default function PaymentsInbox() {
 
   useEffect(() => { void load() }, [load])
 
-  async function confirm(r: InboxRow) {
+  // TDS is only ever cut on a GST bill.
+  const tdsAllowed = (r: InboxRow) => Number(r.project_gst_percent ?? 0) > 0 && r.bill !== 'nongst'
+
+  function startConfirm(r: InboxRow) {
+    if (!tdsAllowed(r)) return void confirm(r, 0)
+    setAsking(null)
+    setTds(Number(r.tds_amount) > 0 ? String(Number(r.tds_amount)) : '')
+    setTdsFor({ id: r.id, confirm: true })
+  }
+
+  async function confirm(r: InboxRow, t: number) {
     setBusy(r.id)
+    if (t !== Number(r.tds_amount ?? 0)) {
+      const s = await setPaymentTds(r.id, t)
+      if (!s.ok) { setBusy(''); return setMsg({ ok: false, text: s.reason }) }
+    }
     const res = await decidePayment(r.id, true)
     setBusy('')
     if (!res.ok) return setMsg({ ok: false, text: res.reason })
-    setMsg({ ok: true, text: `${inr(r.amount)} from ${r.customer_name} confirmed.` })
+    setTdsFor(null)
+    setMsg({ ok: true, text: `${inr(r.amount)} from ${r.customer_name} confirmed${t > 0 ? `, with ${inr(t)} TDS` : ''}.` })
+    void load()
+  }
+
+  async function saveTds(r: InboxRow) {
+    const t = Number(tds) || 0
+    if (tdsFor?.confirm) return confirm(r, t)
+    setBusy(r.id)
+    const res = await setPaymentTds(r.id, t)
+    setBusy('')
+    if (!res.ok) return setMsg({ ok: false, text: res.reason })
+    setTdsFor(null)
+    setMsg({ ok: true, text: t > 0 ? `TDS ${inr(t)} saved on ${r.customer_name}'s payment.` : 'TDS removed.' })
     void load()
   }
 
@@ -83,18 +116,19 @@ export default function PaymentsInbox() {
       name: 'Payments',
       columns: [
         { header: 'Paid on', kind: 'date', width: 12 }, { header: 'Amount', kind: 'money', width: 14 },
+        { header: 'TDS', kind: 'money', width: 12 },
         { header: 'Mode', width: 13 }, { header: 'Reference', width: 22 }, { header: 'Client', width: 28 },
         { header: 'Project', width: 10 }, { header: 'Branch', width: 8 }, { header: 'Recorded by', width: 18 },
         { header: 'Status', width: 20 }, { header: 'Decided by', width: 18 }, { header: 'Note', width: 30 },
         { header: 'Bill', width: 12 },
       ],
       rows: rows.map((r) => [
-        r.paid_on, Number(r.amount), modeLabel(r.mode), r.reference ?? '', r.customer_name, r.project_code,
+        r.paid_on, Number(r.amount), Number(r.tds_amount ?? 0), modeLabel(r.mode), r.reference ?? '', r.customer_name, r.project_code,
         r.branch_code ?? r.branch_name ?? '', r.recorded_name ?? '', PAYMENT_STATE[r.status].label,
         r.decided_name ?? '', [r.note, r.decide_note].filter(Boolean).join(' · '),
         r.bill ? BILL_LABEL[r.bill] : r.project_split ? 'Not marked' : '',
       ]),
-      total: ['Total', rows.reduce((n, r) => n + Number(r.amount), 0), null, null, `${rows.length} payments`, null, null, null, null, null, null, null],
+      total: ['Total', rows.reduce((n, r) => n + Number(r.amount), 0), rows.reduce((n, r) => n + Number(r.tds_amount ?? 0), 0), null, null, `${rows.length} payments`, null, null, null, null, null, null, null],
     }])
   }
 
@@ -163,13 +197,20 @@ export default function PaymentsInbox() {
       <ul className="space-y-2">
         {rows.map((r) => {
           const st = PAYMENT_STATE[r.status]
-          const afterThis = Number(r.project_confirmed) + (r.status === 'pending' ? Number(r.amount) : 0)
+          const rTds = Number(r.tds_amount ?? 0)
+          const typed = tdsFor?.id === r.id ? Number(tds) || 0 : rTds
+          const afterThis = Number(r.project_confirmed) + (r.status === 'pending' ? Number(r.amount) + typed : 0)
           return (
             <li key={r.id} className={`rounded-xl border bg-[#151515] p-4 ${r.status === 'pending' ? 'border-amber-600/30' : 'border-[#242424]'}`}>
               <div className="flex flex-wrap items-start gap-3">
                 <div className="min-w-0 flex-1">
                   <p className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
                     <span className="text-lg font-semibold tabular-nums text-white">{inr(r.amount, true)}</span>
+                    {rTds > 0 && (
+                      <span className="rounded bg-orange-500/10 px-1.5 py-0.5 text-[11px] font-medium text-orange-300">
+                        + TDS {inr(rTds, true)}
+                      </span>
+                    )}
                     <span className="text-sm text-gray-300">{modeLabel(r.mode)}</span>
                     {r.reference && <span className="font-mono text-sm text-orange-300">{r.reference}</span>}
                     {r.bill && (
@@ -212,24 +253,50 @@ export default function PaymentsInbox() {
                     )}
                     {r.status === 'pending' ? (
                       <>
-                        <button onClick={() => { setAsking({ id: r.id, kind: 'reject' }); setWhy('') }} disabled={busy === r.id} className={small}>
+                        <button onClick={() => { setTdsFor(null); setAsking({ id: r.id, kind: 'reject' }); setWhy('') }} disabled={busy === r.id} className={small}>
                           Reject
                         </button>
                         <button
-                          onClick={() => confirm(r)} disabled={busy === r.id}
+                          onClick={() => startConfirm(r)} disabled={busy === r.id}
                           className="flex items-center gap-1 rounded-md bg-green-600 px-3 py-1 text-xs font-medium text-white hover:bg-green-700 disabled:opacity-40"
                         >
                           {busy === r.id ? <Loader2 size={12} className="animate-spin" /> : <Check size={12} />} Confirm
                         </button>
                       </>
                     ) : (
-                      <button onClick={() => { setAsking({ id: r.id, kind: 'reopen' }); setWhy('') }} className={small}>
-                        <RotateCcw size={12} className="mr-1 inline" />Reopen
-                      </button>
+                      <>
+                        {r.status === 'confirmed' && tdsAllowed(r) && (
+                          <button
+                            onClick={() => { setAsking(null); setTds(rTds > 0 ? String(rTds) : ''); setTdsFor({ id: r.id, confirm: false }) }}
+                            className={small}
+                          >
+                            {rTds > 0 ? 'Change TDS' : 'Add TDS'}
+                          </button>
+                        )}
+                        <button onClick={() => { setTdsFor(null); setAsking({ id: r.id, kind: 'reopen' }); setWhy('') }} className={small}>
+                          <RotateCcw size={12} className="mr-1 inline" />Reopen
+                        </button>
+                      </>
                     )}
                   </div>
                 </div>
               </div>
+
+              {tdsFor?.id === r.id && (
+                <div className="mt-3 rounded-lg border border-[#2a2a2a] bg-[#171717] p-3">
+                  <TdsField value={tds} onChange={setTds} received={Number(r.amount)} gstPercent={Number(r.project_gst_percent ?? 0)} />
+                  <div className="mt-2.5 flex flex-wrap items-center gap-2">
+                    <button
+                      onClick={() => void saveTds(r)} disabled={busy === r.id}
+                      className="flex items-center gap-1 rounded-md bg-green-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-green-700 disabled:opacity-40"
+                    >
+                      {busy === r.id ? <Loader2 size={12} className="animate-spin" /> : <Check size={12} />}
+                      {tdsFor.confirm ? (Number(tds) > 0 ? `Confirm with ${inr(Number(tds), true)} TDS` : 'Confirm, no TDS') : 'Save TDS'}
+                    </button>
+                    <button onClick={() => setTdsFor(null)} className="rounded-md px-2 py-1.5 text-xs text-gray-500 hover:text-white">Cancel</button>
+                  </div>
+                </div>
+              )}
 
               {asking?.id === r.id && (
                 <div className="mt-3 flex gap-2">

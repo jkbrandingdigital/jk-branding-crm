@@ -301,7 +301,7 @@ export default function WorkTypesTab() {
   }
 
   return (
-    <div className="max-w-4xl space-y-6">
+    <div className="space-y-6">
       <div>
         <h1 className="text-2xl font-semibold text-white">Design work types</h1>
         <p className="mt-1 text-sm text-gray-400">
@@ -411,6 +411,13 @@ export default function WorkTypesTab() {
                   ) : (
                     <>
                       <td className="px-4 py-2.5">
+                        {/* Plan, Calendar …: the time cannot be known up
+                            front. "As spent" = the minutes are not used and
+                            the designer is paid for the time spent. */}
+                        <div className="flex flex-wrap items-center gap-2">
+                        {r.time_as_spent ? (
+                          <span className="whitespace-nowrap text-xs text-gray-500">15m = 5 pts · 1h = 20 pts</span>
+                        ) : (
                         <div className="flex items-center gap-2">
                           <input
                             type="number"
@@ -423,7 +430,20 @@ export default function WorkTypesTab() {
                             }}
                             className="w-20 rounded-lg border border-[#2a2a2a] bg-[#1a1a1a] px-2 py-1 text-sm text-white focus:border-orange-500 focus:outline-none"
                           />
-                          <span className="text-xs text-gray-500">mins · {mins(r.minutes)}</span>
+                          <span className="whitespace-nowrap text-xs text-gray-500">mins · {mins(r.minutes)}</span>
+                        </div>
+                        )}
+                          <button
+                            onClick={() => void setField(r, { time_as_spent: !r.time_as_spent })}
+                            title={r.time_as_spent ? 'Paid for the time spent — click for a fixed time' : 'Fixed time — click if the time cannot be known up front'}
+                            className={`whitespace-nowrap rounded-full border px-2 py-0.5 text-[11px] ${
+                              r.time_as_spent
+                                ? 'border-orange-500/60 bg-orange-500/10 text-orange-300'
+                                : 'border-[#2a2a2a] text-gray-500 hover:border-orange-500/40 hover:text-gray-300'
+                            }`}
+                          >
+                            {r.time_as_spent ? 'As spent' : 'Fixed'}
+                          </button>
                           {busy === r.id && <Loader2 className="h-3.5 w-3.5 animate-spin text-gray-500" />}
                         </div>
                       </td>

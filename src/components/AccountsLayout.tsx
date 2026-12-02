@@ -2,7 +2,7 @@ import { useEffect, useState, type ReactNode } from 'react'
 import { Link, useLocation } from 'react-router-dom'
 import {
   Wallet, Package, FileText, CalendarOff, CalendarCheck, QrCode,
-  BookOpen, X, IndianRupee, Inbox, Receipt, TrendingUp, Tag, Award, LayoutDashboard, type LucideIcon,
+  BookOpen, X, IndianRupee, Inbox, Receipt, TrendingUp, Tag, Award, LayoutDashboard, Building2, FolderKanban, Landmark, type LucideIcon,
 } from 'lucide-react'
 import Header from './Header'
 import { usePermissions } from '../lib/permissions'
@@ -45,6 +45,17 @@ const NAV: { title: string; items: NavItem[] }[] = [
       { label: 'Sales & payments', path: '/accounts/sales', icon: IndianRupee },
       { label: 'Payments to confirm', path: '/accounts/payments', icon: Inbox, badge: 'waiting' },
       { label: 'Price changes', path: '/accounts/approvals', icon: Tag, badge: 'prices' },
+      { label: 'TDS', path: '/accounts/tds', icon: Landmark },
+    ],
+  },
+  {
+    // The same Customers and Projects screens the admin area has, for
+    // whoever in Accounts has them switched on in Employees. What a
+    // person sees inside is still decided by the database.
+    title: 'Clients',
+    items: [
+      { label: 'Customers', path: '/accounts/customers', icon: Building2, perm: 'mod_customers' },
+      { label: 'Projects', path: '/accounts/projects', icon: FolderKanban, perm: 'mod_projects' },
     ],
   },
   {

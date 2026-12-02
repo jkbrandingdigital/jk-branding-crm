@@ -22,8 +22,9 @@ export type Figures = {
   gst_percent: number
   gst_amount: number
   total: number
-  confirmed: number
+  confirmed: number                // includes TDS the client cut (Fin_F15)
   waiting: number
+  tds?: number                     // TDS on confirmed payments — settled, but not in the bank
   due: number
   status: PayStatus
   nongst?: number                  // W: only shown to an unlocked master (Fin_F10)
@@ -61,6 +62,7 @@ export type ProjectPayment = {
   decided_at: string | null
   mine: boolean
   bill?: Bill | null               // null = not marked (no split, or from before it)
+  tds?: number                     // cut by the client, written by Accounts (Fin_F15)
 }
 
 export type ProjectMoney = {
@@ -142,6 +144,8 @@ export type InboxRow = {
   project_confirmed: number
   bill?: Bill | null
   project_split?: boolean
+  tds_amount?: number
+  project_gst_percent?: number
 }
 
 // ---------------------------------------------------------------- labels
@@ -254,6 +258,34 @@ export const addPayment = (a: {
 export const decidePayment = (id: string, confirm: boolean, note?: string) =>
   call('payment_decide', { p_id: id, p_confirm: confirm, p_note: note?.trim() || null })
 
+// ---- TDS (Fin_F15) --------------------------------------------------
+// The client pays the bill less TDS on the price. The TDS counts towards
+// the bill (it is with the government in our name) but not as cash.
+export const setPaymentTds = (id: string, tds: number) =>
+  call('payment_set_tds', { p_id: id, p_tds: tds })
+
+export const markTdsSeen = (id: string, seen: boolean) =>
+  call('tds_mark_seen', { p_id: id, p_seen: seen })
+
+/** The common rates. The client decides; these only fill the box. */
+export const TDS_RATES = [1, 2, 10] as const
+
+/**
+ * TDS from what reached the bank. The client sends price + GST − TDS,
+ * where TDS is a % of the price, so price = received / (1 + gst − rate).
+ */
+export function tdsFromReceived(received: number, gstPercent: number, ratePercent: number) {
+  const base = received / (1 + gstPercent / 100 - ratePercent / 100)
+  return Math.round(base * ratePercent) / 100
+}
+
+export type TdsRow = {
+  id: string; paid_on: string; quarter: string
+  customer_name: string; gstin: string | null; project_id: string; project_code: string; project_title: string
+  branch_code: string | null; received: number; tds: number; status: PaymentState
+  seen: boolean; seen_name: string | null; seen_at: string | null
+}
+
 export const reopenPayment = (id: string, note: string) =>
   call('payment_reopen', { p_id: id, p_note: note.trim() })
 
@@ -341,6 +373,16 @@ export type ExpenseRow = {
   source: 'manual' | 'payroll'
   payroll_month: string | null
   created_name: string | null
+  paid_from: string | null         // which account it left (Fin_F14)
+}
+
+// The accounts money is paid out of — JK branding, HDFC2361, Cash - Rajkot…
+// A table (Fin_F14), so a new bank account needs no code change.
+export type PayAccount = { id: string; name: string; kind: 'bank' | 'cash' | 'other' }
+
+export async function loadPayAccounts(): Promise<PayAccount[]> {
+  const { data } = await supabase.from('pay_accounts').select('id, name, kind').eq('is_active', true).order('sort').order('name')
+  return (data ?? []) as PayAccount[]
 }
 
 export type PnlRow = {
@@ -378,10 +420,12 @@ export const branchLabel = (b: { code: string | null; name: string | null } | nu
 export const saveExpense = (a: {
   id: string | null; spentOn: string; branch: string | null; category: string; amount: number; gst: number
   paidTo?: string; mode?: PayMode | ''; reference?: string; note?: string; proofPath?: string | null
+  paidFrom?: string
 }) => call('expense_save', {
   p_id: a.id, p_spent_on: a.spentOn, p_branch: a.branch, p_category: a.category,
   p_amount: a.amount, p_gst: a.gst, p_paid_to: a.paidTo?.trim() || null, p_mode: a.mode || null,
   p_reference: a.reference?.trim() || null, p_note: a.note?.trim() || null, p_proof_path: a.proofPath ?? null,
+  p_paid_from: a.paidFrom || null,
 })
 
 export async function removeExpense(id: string) {

@@ -103,7 +103,7 @@ const ROLE_MODULES: Record<string, string[]> = {
   // Accounts watches the same register for what is still owed. No check,
   // no courier — paying for a job and passing it are two different jobs,
   // and one person doing both is how a bad lot gets paid for.
-  accounts: ['mod_job_works', 'job_work_view_all', 'job_work_payment'],
+    accounts: ['mod_job_works', 'job_work_view_all', 'job_work_payment', 'mod_customers', 'mod_projects'],
 
   // The Digital team. Their Digital switches are in the Digital box above
   // the grid; these are the everyday tools beside them.

@@ -43,6 +43,8 @@ export type WorkType = {
   allows_options?: boolean | null
   allows_changes?: boolean | null
   one_timer?: boolean | null
+  // No fixed time (Plan, Calendar): allowed = the time actually spent
+  time_as_spent?: boolean | null
 }
 
 export type TaskAssignee = { user_id: string; assigned_by: string | null; assigned_at: string; is_current: boolean }
@@ -116,6 +118,10 @@ export type TimeStatus = {
 export const CHANGE_SOURCES = [
   { key: 'client', label: 'Client asked for changes', adds: true },
   { key: 'internal', label: 'Our own mistake', adds: false },
+  // The client is sitting with the designer (or on UltraViewer) and the
+  // size cannot be known up front. The timer starts at once, the
+  // coordinator is told, and the time actually spent is what it allows.
+  { key: 'live', label: 'Live with client', adds: true },
 ] as const
 
 export type Priority = 'low' | 'medium' | 'high' | 'urgent'
@@ -161,10 +167,26 @@ export async function loadWorkTypes(): Promise<WorkType[]> {
 }
 
 // Allowed vs actual for every task, in one query — the board needs it per card
-export async function loadTimeStatus(): Promise<Record<string, TimeStatus>> {
-  const { data } = await supabase.from('task_time_status').select('*')
+// Ids go into the URL, so long lists are asked for in slices.
+const ID_SLICE = 150
+const slices = (ids: string[]) => {
+  const out: string[][] = []
+  for (let i = 0; i < ids.length; i += ID_SLICE) out.push(ids.slice(i, i + ID_SLICE))
+  return out
+}
+
+/*
+  Time status for the tasks on screen only. Without ids it reads every
+  task ever made — fine at 100 tasks, slow at 5,000, and the view adds up
+  timers for each one.
+*/
+export async function loadTimeStatus(ids?: string[]): Promise<Record<string, TimeStatus>> {
   const out: Record<string, TimeStatus> = {}
-  for (const r of (data ?? []) as TimeStatus[]) out[r.task_id] = r
+  if (ids && ids.length === 0) return out
+  const parts = ids
+    ? await Promise.all(slices(ids).map((s) => supabase.from('task_time_status').select('*').in('task_id', s)))
+    : [await supabase.from('task_time_status').select('*')]
+  for (const res of parts) for (const r of (res.data ?? []) as TimeStatus[]) out[r.task_id] = r
   return out
 }
 
@@ -193,13 +215,29 @@ export async function loadTaskLabels(): Promise<TaskLabel[]> {
 }
 
 // Every task this person is allowed to see
-export async function loadTasks(): Promise<Task[]> {
+/*
+  Every open task, and closed ones (Completed / Rejected) only from the
+  last `closedDays` days — closed work only grows, and nobody scrolls
+  through last year's to find today's. `closedDays` null = all of them.
+  A closed task counts as recent if it was completed or made in that
+  window (a rejected one may have no completed_at).
+*/
+export async function loadTasks(closedStageIds: string[] = [], closedDays: number | null = null): Promise<Task[]> {
   const out: Task[] = []
+  const since = closedDays != null && closedStageIds.length > 0
+    ? new Date(Date.now() - closedDays * 86400000).toISOString()
+    : null
   for (let start = 0; ; start += 1000) {
-    const { data, error } = await supabase
+    let query = supabase
       .from('tasks')
       .select('*, task_assignees(user_id, assigned_by, assigned_at, is_current)')
       .is('deleted_at', null)
+    if (since) {
+      query = query.or(
+        `stage_id.is.null,stage_id.not.in.(${closedStageIds.join(',')}),completed_at.gte.${since},created_at.gte.${since}`,
+      )
+    }
+    const { data, error } = await query
       .order('created_at', { ascending: false })
       .range(start, start + 999)
     if (error) throw new Error(error.message)
@@ -210,17 +248,22 @@ export async function loadTasks(): Promise<Task[]> {
 }
 
 // How many comments and files each task has (one query each, not one per task)
-export async function loadTaskCounts(): Promise<{ comments: Record<string, number>; files: Record<string, number> }> {
-  const tally = (rows: { task_id: string }[] | null) => {
+// Only for the tasks on screen, when ids are given.
+export async function loadTaskCounts(ids?: string[]): Promise<{ comments: Record<string, number>; files: Record<string, number> }> {
+  const tally = (rows: { task_id: string }[]) => {
     const out: Record<string, number> = {}
-    for (const r of rows ?? []) out[r.task_id] = (out[r.task_id] ?? 0) + 1
+    for (const r of rows) out[r.task_id] = (out[r.task_id] ?? 0) + 1
     return out
   }
-  const [c, f] = await Promise.all([
-    supabase.from('task_comments').select('task_id'),
-    supabase.from('task_attachments').select('task_id'),
-  ])
-  return { comments: tally(c.data), files: tally(f.data) }
+  if (ids && ids.length === 0) return { comments: {}, files: {} }
+  const read = async (table: 'task_comments' | 'task_attachments') => {
+    const res = ids
+      ? await Promise.all(slices(ids).map((s) => supabase.from(table).select('task_id').in('task_id', s)))
+      : [await supabase.from(table).select('task_id')]
+    return res.flatMap((r) => (r.data ?? []) as { task_id: string }[])
+  }
+  const [c, f] = await Promise.all([read('task_comments'), read('task_attachments')])
+  return { comments: tally(c), files: tally(f) }
 }
 
 // Replace who the task is with: old people stay on record, marked as past
